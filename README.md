@@ -27,7 +27,7 @@ Run it locally:
 mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
 ```
 
-## Model — radar-4
+## Model — radar-5
 
 Board rule: rank every protocol that records no token and is not a
 wrapped, staked or bridged product of a token that already trades. That
@@ -44,7 +44,7 @@ Implied value is an expected value, fitted — not a flat multiple.
 radar-3 used a per-category median mcap/TVL multiple; a flat multiple
 cannot tell a $10B protocol from a $10M one, and it cannot tell a
 protocol that will probably never launch from one that probably will.
-radar-4 fits two pieces on this same snapshot and multiplies them:
+radar-5 fits two pieces on this same snapshot and multiplies them:
 
 ```
 sizeValue  = 10 ^ (2.8066 + 0.5517 × log10(tvl_usd))
@@ -57,15 +57,37 @@ launchOdds = logistic(β · x), the probability that a protocol with
              symbol or a market cap). Features: log10(TVL),
              log1p(age in days), chain count, clamped 7-day growth,
              the leave-one-out token-record rate of its category
-             (shrunk toward the global rate, prior 4), and whether
-             Ethereum is one of its chains. Fitted by IRLS on all
-             758 rows. Coefficients:
-             [-6.3063, 0.1941, 0.2680, 0.0184, -0.0314, 5.0476, 0.6062].
+             (shrunk toward the global rate, prior 4), whether
+             Ethereum is one of its chains, and — new in radar-5 —
+             two DefiLlama features: `fees_growth_c` (fees in the
+             30 days ending 2026-11-14 over the prior 30 days, minus
+             1, clamped [-1, 5]) and `log_rev_fees` (log10 of
+             revenue over fees in the same 30 days, clipped [-3, 0],
+             a revenue-capture proxy). Each carries an always-on
+             missing indicator, and a missing value takes the
+             training-fold median — never a zero. Fitted by IRLS on
+             all 758 rows. Coefficients:
+             [-5.3554, 0.1750, 0.2789, 0.0205, -0.0290, 4.6364,
+              0.6580, 0.1192, 0.3531, 0.5043, -1.2370].
 implied    = max(1, round(sizeValue × launchOdds))
 ```
 
 One snapshot row, autofinance, carries mcap_usd −1, a sentinel, not a
 price, and is excluded by the > 0 rule.
+
+The two radar-5 features come from DefiLlama's public daily
+fees/revenue history (`lib/fees_features.json`, 758 slugs), aggregated
+as-of the snapshot date 2026-11-14, so no post-snapshot information
+enters the model. A slug DefiLlama has no series for is missing, never
+zero: the value is median-imputed from the training fold and the
+missing indicator records it. Both features passed the strict nested
+gate one at a time — LOOCV and all 5 walk-forward cuts, AUC up and
+Brier down at every cut — and as a pair they lift the odds LOOCV from
+0.717/0.212 to 0.738/0.206. Fees/TVL variants, multichain, and the
+tokenomics features (FDV, unlocks, inflation, NVT, velocity) were
+tried and rejected: the first group fails the walk-forward gate, the
+last group is leakage by construction — it is only observable for
+protocols that already have a token.
 
 ### Validation — held out twice, recomputed by the program at runtime
 
@@ -75,7 +97,7 @@ sealed snapshot only:
 | Piece | LOOCV | Walk-forward (listed before / after 2025-06-01) |
 |---|---|---|
 | Size curve | RMSE 0.913 in log10(mcap), vs 1.003 flat median and 1.032 radar-3 | RMSE 1.089 on 20 test peers (train 75); flat median 1.259 on the same split |
-| Launch odds | AUC 0.717, Brier 0.212 | AUC 0.649, Brier 0.241 vs 0.299 base rate (train 401, test 244) |
+| Launch odds | AUC 0.738, Brier 0.206 | AUC 0.665, Brier 0.230 vs 0.299 base rate (train 401, test 244) |
 
 Terms tried and rejected by the held-out tests: category offsets on
 the size curve, age / growth / chain-count terms on the size curve, a
@@ -87,7 +109,7 @@ held-out test, but it does not beat a training-mean baseline on late
 walk-forward cuts (R² −0.41 at the 2025-06-01 cut) — the curve's level
 drifts across listing cohorts. And end to end, leave-one-out on the
 128 priced peers, the Spearman correlation between predicted implied
-value and actual market cap is 0.394 for radar-4, 0.411 for the size
+value and actual market cap is 0.385 for radar-5 (0.394 for radar-4), 0.411 for the size
 curve alone, 0.387 for radar-3, 0.416 for a flat median, and 0.439 for
 TVL alone — that test cannot grade the odds factor, because every
 priced peer has already launched. The odds factor is kept because it
@@ -105,13 +127,13 @@ record (128 priced, 16 with a non-positive market-cap sentinel, 272
 with a record but no market cap). The live-token view shows the top
 24 of the 416 by market cap.
 
-Top 5 (radar-4): 1. Veda $39.3M, 2. USDD $39.2M, 3. Steakhouse
-Financial $27.0M, 4. DeFi Saver Asset Management $22.6M, 5. Sentora
-Curator $20.6M. Total implied value $1.05B, median $3.1M. In all,
-195 of 197 rows change rank versus radar-3, because the value is now
-a fitted curve times a launch probability instead of a flat multiple
-— the mega-TVL curators that dominated radar-3 fall hardest, since
-their categories rarely launch tokens (Risk Curators: 13% token
+Top 5 (radar-5): 1. Veda $49.1M, 2. USDD $47.6M, 3. Steakhouse
+Financial $36.4M, 4. Sentora Curator $30.2M, 5. DeFi Saver Asset
+Management $25.8M. Total implied value $1.08B, median $3.1M. The
+top-5 set is identical to radar-4 and the top-10 overlap is 7/10;
+the biggest moves are mid-board, where the new fees features bite
+hardest. The mega-TVL curators that dominated radar-3 stay down,
+since their categories rarely launch tokens (Risk Curators: 13% token
 rate) and the size curve itself discounts very large TVL.
 
 No protocol name is special-cased. "Records no token" means the
@@ -140,7 +162,7 @@ Screenshots (1280×800, regenerated from this dashboard):
 ## Files
 
 - `main.ts` — entrypoint
-- `lib/model.ts` — model radar-4: fitted size curve, launch odds,
+- `lib/model.ts` — model radar-5: fitted size curve, launch odds,
   held-out validation, bootstrap rank ranges, board, farm plans
 - `VALIDATION.md` — the full validation report
 - `vendor/makefun-board.ts` — make.fun dossier library, unchanged
@@ -150,9 +172,9 @@ Screenshots (1280×800, regenerated from this dashboard):
 
 ## Before submission (not done yet)
 
-This is a v4 candidate for a resubmit: a radar-3 entry is already
-submitted (submission `01a24f92-9b7a-7583-895e-5bf5b0401e72`, commit
-`9839fe5c05e41a8271906a8aaeaa099c5cb942d2`). Resubmit only on the
+This is a radar-5 candidate for a resubmit: a radar-4 entry is already
+submitted (submission `01a24fd5-4fd2-73af-8256-35b495c1136c`, commit
+`eb16d7ad478f0688a9513f74e57dd10f75e671b4`). Resubmit only on the
 owner's decision — the last submission is final. To resubmit: push
 this build to the same repo, bundle the agent transcripts that built
 this entry, redact personal details, run the kit check, and submit

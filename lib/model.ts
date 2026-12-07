@@ -1,7 +1,11 @@
-// Token Radar model radar-4: one snapshot in, one ranked board out.
+// Token Radar model radar-5: one snapshot in, one ranked board out.
 //
-// radar-4 replaces radar-3's peer-median multiple with a fitted model,
-// because a flat multiple cannot tell a $10B protocol from a $10M one:
+// radar-5 is radar-4 plus two DefiLlama odds features (fees_growth_c,
+// the 30-day fees growth, and log_rev_fees, the log revenue-capture
+// share, both as-of 2026-11-14 and median-imputed from the training
+// fold with always-on missing indicators). radar-4 replaced radar-3's
+// peer-median multiple with a fitted model, because a flat multiple
+// cannot tell a $10B protocol from a $10M one:
 // the market pays a smaller multiple per dollar of TVL the bigger the
 // protocol gets, and a protocol that will probably never launch a token
 // is worth less than one that probably will. The board's implied value
@@ -24,8 +28,12 @@
 //                Features: log10(TVL), log1p(age in days), chain
 //                count, clamped 7-day growth, the leave-one-out
 //                token-record rate of its category shrunk toward the
-//                global rate with prior 4, and whether Ethereum is
-//                one of its chains. Fitted by IRLS on all 758 rows.
+//                global rate with prior 4, whether Ethereum is one
+//                of its chains, and (radar-5) fees_growth_c and
+//                log_rev_fees from DefiLlama daily fees/revenue
+//                as-of 2026-11-14, median-imputed from the training
+//                fold with always-on missing indicators. Fitted by
+//                IRLS on all 758 rows.
 //
 // Every term survived two held-out tests before it was kept (the full
 // report is in VALIDATION.md, and the program recomputes the headline
@@ -45,18 +53,25 @@
 //     them. The curve's claim over radar-3 is the LOOCV win and the
 //     walk-forward win over the flat multiple, not a walk-forward
 //     win over the mean.
-//   launch odds: LOOCV AUC 0.717, Brier 0.212; walk-forward AUC 0.649,
-//     Brier 0.241 against a 0.299 base-rate baseline. The category
+//   launch odds: LOOCV AUC 0.738, Brier 0.206; walk-forward AUC 0.665,
+//     Brier 0.230 against a 0.299 base-rate baseline. The category
 //     rate carries most of the signal; the Ethereum dummy is the only
-//     extra term that improved both tests.
+//     extra term that improved both tests in radar-4, and in radar-5
+//     the two DefiLlama features improve both tests at every one of
+//     5 walk-forward cuts.
 //   terms tried and REJECTED by the held-out tests: category offsets
 //     on the size curve, age / growth / chain-count terms on the size
 //     curve, a quadratic log-TVL term, age-bucket dummies on the odds
 //     (walk-forward Brier 0.333, worse than the 0.299 base rate),
 //     a logTVL x log-age interaction, and a TVL-percentile term.
+//     radar-5 also rejected: fees/TVL variants (they fail the strict
+//     gate at the last walk-forward cut), a multichain dummy, and
+//     FDV / market cap, FDV / Revenue, unlock cliffs, inflation,
+//     NVT / MVRV and velocity — leakage by construction, observable
+//     only for protocols that already have a token.
 //   end to end, leave-one-out on the 128 priced peers: the Spearman
 //     rank correlation between predicted implied value and actual
-//     market cap is 0.397 for radar-4, 0.411 for the size curve alone,
+//     market cap is 0.385 for radar-5, 0.411 for the size curve alone,
 //     0.387 for radar-3 and 0.416 for a flat median; ranking priced
 //     peers by TVL alone is 0.439. That test cannot grade the odds
 //     factor (every priced peer has already launched, so launch odds
@@ -123,7 +138,7 @@ export const MODEL: ModelConstants = {
   bootstrap_seed: 20261114,
 };
 
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** log10, guarded so a zero or negative TVL never reaches a logarithm. */
 function log10(n: number): number {
@@ -396,6 +411,43 @@ export function parseSnapshot(text: string): Snapshot {
   };
 }
 
+export interface FeesFeatureRow {
+  fees_growth_c: number | null;
+  log_rev_fees: number | null;
+}
+
+export interface FeesFeatures {
+  as_of: string;
+  source: string;
+  features: Map<string, FeesFeatureRow>;
+}
+
+/** Parse lib/fees_features.json: per-slug DefiLlama fees/revenue features
+ *  as-of the snapshot date. A slug absent from the file, or a null value,
+ *  means DefiLlama carries no series for it — never a zero. */
+export function parseFeesFeatures(text: string): FeesFeatures {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new SnapshotError('fees_features.json is not JSON');
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new SnapshotError('fees_features.json is not a JSON object');
+  const o = raw as Record<string, unknown>;
+  if (typeof o.as_of !== 'string' || typeof o.source !== 'string' || typeof o.features !== 'object' || o.features === null) {
+    throw new SnapshotError('fees_features.json lacks as_of, source or features');
+  }
+  const features = new Map<string, FeesFeatureRow>();
+  for (const [slug, v] of Object.entries(o.features as Record<string, unknown>)) {
+    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new SnapshotError(`fees_features.json row ${slug} is not an object`);
+    const r = v as Record<string, unknown>;
+    const numOrNull = (x: unknown): number | null =>
+      typeof x === 'number' && Number.isFinite(x) ? x : null;
+    features.set(slug, { fees_growth_c: numOrNull(r.fees_growth_c), log_rev_fees: numOrNull(r.log_rev_fees) });
+  }
+  return { as_of: o.as_of, source: o.source, features };
+}
+
 // ---- Board rule: which protocols are rankable, and why not. --------
 
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
@@ -436,6 +488,7 @@ export interface SizeCurve {
 export interface OddsModel {
   coefficients: number[];
   features: string[];
+  medians: OddsMedians;
 }
 
 function growthPct(p: SnapshotProtocol, model: ModelConstants): number {
@@ -469,9 +522,19 @@ export function categoryRateLOO(snapshot: Snapshot, target: SnapshotProtocol, mo
   return (sum + model.cat_rate_prior * global) / (count + model.cat_rate_prior);
 }
 
-/** The odds model's feature vector, in the order the coefficients name. */
-export function oddsFeatures(p: SnapshotProtocol, snapshot: Snapshot, model: ModelConstants): number[] {
+/** The odds model's RAW feature vector (8 columns). Columns 6-7 are the
+ *  radar-5 DefiLlama features; NaN means "no series" and is imputed by
+ *  prepareOddsMatrix, never read as a number. Thread the fees map
+ *  through every caller so the same vector is used in fitting,
+ *  validation, bootstrap and scoring. */
+export function oddsFeatures(
+  p: SnapshotProtocol,
+  snapshot: Snapshot,
+  model: ModelConstants,
+  fees: FeesFeatures | null = null,
+): number[] {
   const age = ageFor(p, snapshot.as_of, model);
+  const row = fees?.features.get(p.slug);
   return [
     log10(p.tvl_usd),
     Math.log1p(age),
@@ -479,10 +542,38 @@ export function oddsFeatures(p: SnapshotProtocol, snapshot: Snapshot, model: Mod
     growthPct(p, model),
     categoryRateLOO(snapshot, p, model),
     p.chains.includes('Ethereum') ? 1 : 0,
+    row?.fees_growth_c ?? NaN,
+    row?.log_rev_fees ?? NaN,
   ];
 }
 
-export const ODDS_FEATURES = ['log10_tvl', 'log1p_age_days', 'n_chains', 'growth_pct_clamped', 'category_token_rate_loo', 'ethereum_main'];
+export const ODDS_FEATURES = ['log10_tvl', 'log1p_age_days', 'n_chains', 'growth_pct_clamped', 'category_token_rate_loo', 'ethereum_main', 'fees_growth_c', 'log_rev_fees'];
+export const ODDS_FITTED_FEATURES = [...ODDS_FEATURES, 'miss_fees_growth_c', 'miss_log_rev_fees'];
+
+export type OddsMedians = [number, number];
+
+/** Medians of the two new features over the GIVEN rows (a training fold
+ *  in validation, all rows in the final fit). A column with no observed
+ *  value anywhere medians to 0. */
+export function oddsMedians(rawRows: number[][]): OddsMedians {
+  const med = (col: number): number => {
+    const vals = rawRows.map((r) => r[col]!).filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+    if (vals.length === 0) return 0;
+    const mid = Math.floor(vals.length / 2);
+    return vals.length % 2 === 1 ? vals[mid]! : (vals[mid - 1]! + vals[mid]!) / 2;
+  };
+  return [med(6), med(7)];
+}
+
+/** One raw 8-column row -> the fitted 10-column row: missing new
+ *  features take the fold median, and two indicator columns record
+ *  which were missing. The indicators are ALWAYS appended, so every
+ *  fold, every bootstrap rep and the final fit share one width. */
+export function imputeOddsRow(raw: number[], medians: OddsMedians): number[] {
+  const fg = Number.isFinite(raw[6]) ? raw[6]! : medians[0];
+  const rf = Number.isFinite(raw[7]) ? raw[7]! : medians[1];
+  return [...raw.slice(0, 6), fg, rf, Number.isFinite(raw[6]) ? 0 : 1, Number.isFinite(raw[7]) ? 0 : 1];
+}
 
 export function fitSizeCurve(snapshot: Snapshot, model: ModelConstants): SizeCurve {
   const peers = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
@@ -501,24 +592,33 @@ export function fitSizeCurve(snapshot: Snapshot, model: ModelConstants): SizeCur
   };
 }
 
-export function fitOdds(snapshot: Snapshot, model: ModelConstants): OddsModel {
-  const rows = snapshot.protocols.map((p) => oddsFeatures(p, snapshot, model));
+export function fitOdds(snapshot: Snapshot, model: ModelConstants, fees: FeesFeatures | null = null): OddsModel {
+  const rows = snapshot.protocols.map((p) => oddsFeatures(p, snapshot, model, fees));
   const y = snapshot.protocols.map((p) => (hasTokenRecord(p) ? 1 : 0));
-  const beta = logitFit(rows, y);
+  const medians = oddsMedians(rows);
+  const beta = logitFit(rows.map((r) => imputeOddsRow(r, medians)), y);
   // Full precision, for the same reason as the size curve: these
   // coefficients feed the board directly.
-  return { coefficients: beta, features: [...ODDS_FEATURES] };
+  return { coefficients: beta, features: [...ODDS_FITTED_FEATURES], medians };
 }
 
 export function sizeValue(p: SnapshotProtocol, curve: SizeCurve): number {
   return Math.pow(10, curve.intercept + curve.slope * log10(p.tvl_usd));
 }
 
-export function launchOdds(p: SnapshotProtocol, snapshot: Snapshot, odds: OddsModel, model: ModelConstants): number {
-  const x = oddsFeatures(p, snapshot, model);
+/** Predict launch odds from one raw 8-column row with a fitted model:
+ *  same imputation as the fit, no refit. Used by the end-to-end test
+ *  and the bootstrap. */
+export function predictOdds(raw: number[], odds: OddsModel): number {
+  const x = imputeOddsRow(raw, odds.medians);
   let z = odds.coefficients[0]!;
   for (let j = 0; j < x.length; j++) z += odds.coefficients[j + 1]! * x[j]!;
   return sigmoid(z);
+}
+
+export function launchOdds(p: SnapshotProtocol, snapshot: Snapshot, odds: OddsModel, model: ModelConstants, fees: FeesFeatures | null = null): number {
+  const x = oddsFeatures(p, snapshot, model, fees);
+  return predictOdds(x, odds);
 }
 
 export interface ImpliedParts {
@@ -529,11 +629,14 @@ export interface ImpliedParts {
   growth_pct: number;
   cat_rate: number;
   eth_main: boolean;
+  fees_growth_c: number | null;
+  log_rev_fees: number | null;
 }
 
-export function impliedParts(p: SnapshotProtocol, snapshot: Snapshot, curve: SizeCurve, odds: OddsModel, model: ModelConstants): ImpliedParts {
+export function impliedParts(p: SnapshotProtocol, snapshot: Snapshot, curve: SizeCurve, odds: OddsModel, model: ModelConstants, fees: FeesFeatures | null = null): ImpliedParts {
   const size = sizeValue(p, curve);
-  const o = launchOdds(p, snapshot, odds, model);
+  const o = launchOdds(p, snapshot, odds, model, fees);
+  const row = fees?.features.get(p.slug);
   return {
     implied: Math.max(1, Math.round(size * o)),
     size_value: size,
@@ -542,6 +645,8 @@ export function impliedParts(p: SnapshotProtocol, snapshot: Snapshot, curve: Siz
     growth_pct: growthPct(p, model),
     cat_rate: categoryRateLOO(snapshot, p, model),
     eth_main: p.chains.includes('Ethereum'),
+    fees_growth_c: row?.fees_growth_c ?? null,
+    log_rev_fees: row?.log_rev_fees ?? null,
   };
 }
 
@@ -602,7 +707,7 @@ function radar3Multiple(peers: SnapshotProtocol[], target: SnapshotProtocol): nu
   return Math.min(1.5, Math.max(0.02, multiple));
 }
 
-export function validateModel(snapshot: Snapshot, model: ModelConstants): Validation {
+export function validateModel(snapshot: Snapshot, model: ModelConstants, fees: FeesFeatures | null = null): Validation {
   const peers = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
   const peerX = peers.map((p) => [log10(p.tvl_usd)]);
   const peerY = peers.map((p) => Math.log10(p.mcap_usd as number));
@@ -635,14 +740,17 @@ export function validateModel(snapshot: Snapshot, model: ModelConstants): Valida
 
   // Odds LOOCV and walk-forward. The walk-forward category rate is
   // computed from the training rows only, so nothing leaks forward.
-  const allX = snapshot.protocols.map((p) => oddsFeatures(p, snapshot, model));
+  // The two new features are median-imputed from the training fold
+  // only, with always-on missing indicators, exactly as in the fit.
+  const allX = snapshot.protocols.map((p) => oddsFeatures(p, snapshot, model, fees));
   const allY = snapshot.protocols.map((p) => (hasTokenRecord(p) ? 1 : 0));
   const looOdds: number[] = [];
   for (let i = 0; i < snapshot.protocols.length; i++) {
     const trainX = allX.filter((_, j) => j !== i);
     const trainY = allY.filter((_, j) => j !== i);
-    const beta = logitFit(trainX, trainY);
-    looOdds.push(sigmoid(beta[0]! + beta.slice(1).reduce((s, b, j) => s + b * allX[i]![j]!, 0)));
+    const medians = oddsMedians(trainX);
+    const beta = logitFit(trainX.map((r) => imputeOddsRow(r, medians)), trainY);
+    looOdds.push(predictOdds(allX[i]!, { coefficients: beta, features: ODDS_FITTED_FEATURES, medians }));
   }
   const trainIdx = snapshot.protocols.map((p, i) => (listedBefore(p, WALK_FORWARD_CUT) ? i : -1)).filter((i) => i >= 0);
   const testIdx = snapshot.protocols.map((p, i) => (listedOnOrAfter(p, WALK_FORWARD_CUT) ? i : -1)).filter((i) => i >= 0);
@@ -661,12 +769,14 @@ export function validateModel(snapshot: Snapshot, model: ModelConstants): Valida
   const wfX = (idx: number[]): number[][] =>
     idx.map((i) => {
       const p = snapshot.protocols[i]!;
-      const x = oddsFeatures(p, snapshot, model);
+      const x = oddsFeatures(p, snapshot, model, fees);
       x[4] = trainCatRate(p);
       return x;
     });
-  const wfBetaOdds = logitFit(wfX(trainIdx), trainIdx.map((i) => allY[i]!));
-  const wfOdds = wfX(testIdx).map((x) => sigmoid(wfBetaOdds[0]! + wfBetaOdds.slice(1).reduce((s, b, j) => s + b * x[j]!, 0)));
+  const wfTrainRaw = wfX(trainIdx);
+  const wfMedians = oddsMedians(wfTrainRaw);
+  const wfBetaOdds = logitFit(wfTrainRaw.map((r) => imputeOddsRow(r, wfMedians)), trainIdx.map((i) => allY[i]!));
+  const wfOdds = wfX(testIdx).map((x) => predictOdds(x, { coefficients: wfBetaOdds, features: ODDS_FITTED_FEATURES, medians: wfMedians }));
   const wfY = testIdx.map((i) => allY[i]!);
 
   // End to end: leave one priced peer out, predict its implied value
@@ -689,9 +799,9 @@ export function validateModel(snapshot: Snapshot, model: ModelConstants): Valida
       protocols: snapshot.protocols.filter((p) => p !== held),
       watchlist: snapshot.watchlist,
     };
-    const betaOdds = logitFit(restSnap.protocols.map((p) => oddsFeatures(p, restSnap, model)), restSnap.protocols.map((p) => (hasTokenRecord(p) ? 1 : 0)));
-    const xHeld = oddsFeatures(held, restSnap, model);
-    const odds = sigmoid(betaOdds[0]! + betaOdds.slice(1).reduce((s, b, j) => s + b * xHeld[j]!, 0));
+    const oddsModel = fitOdds(restSnap, model, fees);
+    const xHeld = oddsFeatures(held, restSnap, model, fees);
+    const odds = predictOdds(xHeld, oddsModel);
     e2eV4.push(size * odds);
     e2eSize.push(size);
     e2eR3.push(held.tvl_usd * radar3Multiple(restPeers, held));
@@ -766,6 +876,8 @@ export interface BoardRow {
     cat_rate: number;
     eth_main: boolean;
     age_days: number | null;
+    fees_growth_c: number | null;
+    log_rev_fees: number | null;
   };
   farm_steps: string[];
 }
@@ -926,6 +1038,7 @@ export function bootstrapRankRanges(
   snapshot: Snapshot,
   boardSlugs: string[],
   model: ModelConstants,
+  fees: FeesFeatures | null = null,
 ): Map<string, { lo: number; hi: number }> {
   const rand = mulberry32(model.bootstrap_seed);
   const index = bySlug(snapshot.protocols);
@@ -938,14 +1051,12 @@ export function bootstrapRankRanges(
     const curve: SizeCurve = { intercept: beta[0]!, slope: beta[1]!, peers: bootPeers.length, resid_sd: 0 };
     const bootRows = sampleWithReplacement(snapshot.protocols, rand);
     const bootSnap: Snapshot = { as_of: snapshot.as_of, source: snapshot.source, floor_usd: snapshot.floor_usd, protocols: bootRows, watchlist: snapshot.watchlist };
-    const bootOdds = fitOdds(bootSnap, model);
+    const bootOdds = fitOdds(bootSnap, model, fees);
     const scored = boardSlugs.map((slug) => {
       const p = index.get(slug)!;
       const size = sizeValue(p, curve);
-      const x = oddsFeatures(p, bootSnap, model);
-      let z = bootOdds.coefficients[0]!;
-      for (let j = 0; j < x.length; j++) z += bootOdds.coefficients[j + 1]! * x[j]!;
-      return { slug, implied: Math.max(1, Math.round(size * sigmoid(z))) };
+      const x = oddsFeatures(p, bootSnap, model, fees);
+      return { slug, implied: Math.max(1, Math.round(size * predictOdds(x, bootOdds))) };
     });
     const ordered = sortScored(scored);
     ordered.forEach((s, i) => ranksBySlug.get(s.slug)!.push(i + 1));
@@ -960,9 +1071,9 @@ export function bootstrapRankRanges(
   return out;
 }
 
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
+export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, fees: FeesFeatures | null = null): BoardRow[] {
   const curve = fitSizeCurve(snapshot, model);
-  const odds = fitOdds(snapshot, model);
+  const odds = fitOdds(snapshot, model, fees);
   const index = bySlug(snapshot.protocols);
   const watch = new Set(snapshot.watchlist);
   const chosen = snapshot.protocols.filter((p) => isRankable(p));
@@ -972,12 +1083,12 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   }
   const parts = new Map<string, ImpliedParts>();
   const scored = chosen.map((p) => {
-    const v = impliedParts(p, snapshot, curve, odds, model);
+    const v = impliedParts(p, snapshot, curve, odds, model, fees);
     parts.set(p.slug, v);
     return { p, implied: v.implied, slug: p.slug };
   });
   const ordered = sortScored(scored);
-  const ranges = bootstrapRankRanges(snapshot, ordered.map((s) => s.slug), model);
+  const ranges = bootstrapRankRanges(snapshot, ordered.map((s) => s.slug), model, fees);
   return ordered.map((s, i) => {
     const p = s.p;
     const v = parts.get(p.slug)!;
@@ -1010,6 +1121,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
         cat_rate: v.cat_rate,
         eth_main: v.eth_main,
         age_days: v.age,
+        fees_growth_c: v.fees_growth_c,
+        log_rev_fees: v.log_rev_fees,
       },
       farm_steps: farmSteps(p, v.age).map(stepText),
     };
@@ -1093,11 +1206,11 @@ export function accountFor(snapshot: Snapshot): Accounting {
   };
 }
 
-export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
+export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL, fees: FeesFeatures | null = null): { board: BoardRow[]; radar: RadarData } {
   const curve = fitSizeCurve(snapshot, model);
-  const odds = fitOdds(snapshot, model);
-  const validation = validateModel(snapshot, model);
-  const board = buildBoard(snapshot, model);
+  const odds = fitOdds(snapshot, model, fees);
+  const validation = validateModel(snapshot, model, fees);
+  const board = buildBoard(snapshot, model, fees);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const radar: RadarData = {

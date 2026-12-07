@@ -1,10 +1,10 @@
 // Token Radar — the runnable entrypoint for bounty token-radar-01,
-// model radar-4.
+// model radar-5.
 //
 // What this file does, in plain order:
 //   1. find the sealed DefiLlama snapshot (a JSON file, or a directory
 //      holding snapshot.json) and read it as text;
-//   2. hand it to the radar-4 model in lib/model.ts, which fits a Huber
+//   2. hand it to the radar-5 model in lib/model.ts, which fits a Huber
 //      log-log size curve and a launch-odds logit on the snapshot
 //      itself, validates both held-out, bootstraps rank ranges, and
 //      returns a ranked board plus the dashboard payload;
@@ -40,9 +40,11 @@ import {
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  MODEL,
   boardIssue,
   buildRadar,
   dataScript,
+  parseFeesFeatures,
   parseSnapshot,
 } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
@@ -162,10 +164,11 @@ if (!existsSync(inputFile)) {
   );
 }
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
+const fees = parseFeesFeatures(readFileSync(join(repositoryRoot, 'lib', 'fees_features.json'), 'utf8'));
 
 // ---- Step 2: fit, validate, score, and gate the board. ----------
 
-const { board, radar } = buildRadar(snapshot);
+const { board, radar } = buildRadar(snapshot, MODEL, fees);
 const gateProblem = boardIssue(board, snapshot);
 if (gateProblem !== null) {
   fail(`token radar: the model wrote a board the gate refuses: ${gateProblem}\n`, 1);
@@ -202,8 +205,8 @@ writeFileSync(
 
 const totalImplied = board.reduce((n, r) => n + r.implied_value_usd, 0);
 process.stdout.write(
-  `token radar radar-4: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside), total implied $${totalImplied}\n` +
-    `token radar radar-4: size curve log10(mcap) = ${radar.size_curve.intercept.toFixed(4)} + ${radar.size_curve.slope.toFixed(4)} x log10(tvl) on ${radar.size_curve.peers} peers, LOOCV RMSE ${radar.validation.size_curve.loocv_rmse}, walk-forward RMSE ${radar.validation.size_curve.walkforward_rmse}\n` +
-    `token radar radar-4: launch odds LOOCV AUC ${radar.validation.odds.loocv_auc}, Brier ${radar.validation.odds.loocv_brier}; walk-forward AUC ${radar.validation.odds.walkforward_auc}, Brier ${radar.validation.odds.walkforward_brier}\n` +
+  `token radar radar-5: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside), total implied $${totalImplied}\n` +
+    `token radar radar-5: size curve log10(mcap) = ${radar.size_curve.intercept.toFixed(4)} + ${radar.size_curve.slope.toFixed(4)} x log10(tvl) on ${radar.size_curve.peers} peers, LOOCV RMSE ${radar.validation.size_curve.loocv_rmse}, walk-forward RMSE ${radar.validation.size_curve.walkforward_rmse}\n` +
+    `token radar radar-5: launch odds LOOCV AUC ${radar.validation.odds.loocv_auc}, Brier ${radar.validation.odds.loocv_brier}; walk-forward AUC ${radar.validation.odds.walkforward_auc}, Brier ${radar.validation.odds.walkforward_brier}\n` +
     `token radar: wrote ${join(outputDir, 'board.json')}, ${join(outputDir, 'data.js')}, ${join(outputDir, 'dashboard')} (3 files), ${join(outputDir, 'screenshots')} (${shotNames.length} images) and ${join(outputDir, 'dossier.json')}\n`,
 );
